@@ -82,6 +82,7 @@ GHOST_DUE_S = 120       # a run with no GPS due this soon (or past) at a stop it
 GHOST_TTL = 4 * 60      # s a ghost is kept after the last stop listing it
 PASSAGE_GAP_S = 120     # longest gap between two polls of a stop that times a passage
 PASSAGE_NEAR_M = 1500   # a passage counts only this close to where the filter has the bus
+FEED_WINDOW_S = 600     # s, the feed health stats in /api/status cover this long
 PASSED_GPS_M = 50       # a passage this far past a standing bus's GPS: the GPS froze, it drove on
 # Every FULL_EVERY-th sweep polls the full set; the others only the stops just ahead of
 # known buses and the termini (1: always full, as before).
@@ -308,6 +309,64 @@ class Ghost:
                 **self.meta}
 
 
+class FeedStats:
+    """How the operator's feed behaved over the last FEED_WINDOW_S, for /api/status
+    (and so for a study's status log): how long its answers took and how often they
+    failed, how often each bus's GPS position changed, and the longest stretch with no
+    bus moving at all. Slow or failing answers point at the operator's server; long
+    intervals for single buses at the buses reporting less often; a long stretch with
+    nobody moving at the feed as a whole standing still."""
+
+    def __init__(self):
+        self.lock = threading.Lock()  # fetches come from the pool's threads
+        self.fetches = collections.deque(maxlen=20000)  # (t, seconds, answered)
+        self.updates = collections.deque(maxlen=20000)  # (t, seconds since that bus last moved)
+        self.moves = collections.deque(maxlen=20000)    # sweeps that saw any bus move
+        self.moved_at = {}                              # trip -> its last position change
+
+    def fetched(self, t, dt, ok):
+        with self.lock:
+            self.fetches.append((t, dt, ok))
+
+    def moved(self, trip, t):
+        with self.lock:
+            last = self.moved_at.get(trip)
+            if last is not None:
+                self.updates.append((t, t - last))
+            self.moved_at[trip] = t
+
+    def sweep_moved(self, t):
+        with self.lock:
+            self.moves.append(t)
+
+    def forget(self, live):
+        with self.lock:
+            for k in [k for k in self.moved_at if k not in live]:
+                del self.moved_at[k]
+
+    def summary(self, now):
+        lo = now - FEED_WINDOW_S
+        with self.lock:
+            fs = [f for f in self.fetches if f[0] >= lo]
+            us = sorted(u[1] for u in self.updates if u[0] >= lo)
+            ms = [m for m in self.moves if m >= lo]
+        q = lambda xs, f: xs[min(len(xs) - 1, int(f * len(xs)))] if xs else None
+        ms_ = lambda x: None if x is None else round(x * 1000)
+        s_ = lambda x: None if x is None else round(x)
+        lat = sorted(f[1] for f in fs if f[2])
+        gaps = [b - a for a, b in zip(ms, ms[1:])] + ([now - ms[-1]] if ms else [])
+        return {"window_s": FEED_WINDOW_S,
+                "requests": len(fs), "errors": sum(1 for f in fs if not f[2]),
+                "latency_ms": {"median": ms_(q(lat, 0.5)), "p95": ms_(q(lat, 0.95)),
+                               "max": ms_(lat[-1] if lat else None)},
+                # per bus, time between two different GPS positions; standing at stops
+                # and lights counts too, so compare hours rather than read it as is
+                "bus_updates": len(us),
+                "update_interval_s": {"median": s_(q(us, 0.5)), "p90": s_(q(us, 0.9)),
+                                      "max": s_(us[-1] if us else None)},
+                "updates_over_60s": round(sum(1 for u in us if u > 60) / len(us), 3) if us else None,
+                "longest_no_move_s": s_(max(gaps)) if gaps else None}  # the open stretch counts
+
 class Tracker:
     def __init__(self, lines):
         self.lines = lines
@@ -329,6 +388,7 @@ class Tracker:
         self.pending = []      # departures due soon that no known bus will take
         self.stats = {"sweeps": 0, "requests": 0, "last_sweep": None, "last_batch": None,
                       "batch_intervals": []}
+        self.feed = FeedStats()
         self.pool = ThreadPoolExecutor(4)
         self._stop_index = (None, {})  # (variant keys it was built from, code -> entry)
         self._operator = {}            # stop code -> (time fetched, runs)
@@ -665,10 +725,14 @@ class Tracker:
 
     # ---- polling -----------------------------------------------------
     def _fetch(self, code):
+        t0 = time.time()
         try:
             self.stats["requests"] += 1
-            return code, get("mrcruns", StopCode=code, IsUrban="true") or []
+            rs = get("mrcruns", StopCode=code, IsUrban="true") or []
+            self.feed.fetched(t0, time.time() - t0, True)
+            return code, rs
         except Exception as e:
+            self.feed.fetched(t0, time.time() - t0, False)
             log.warning("stop %s: %s", code, e)
             return code, None
 
@@ -727,9 +791,13 @@ class Tracker:
                 if tr.add_fix(t, r["Latitude"], r["Longitude"]):
                     updated += 1
                     moved.append(tr)
+                    self.feed.moved(trip, t)
                 else:
                     self._standing(tr, t)
                 self.seen[trip] = t
+        if moved:
+            self.feed.sweep_moved(t)
+        self.feed.forget(self.tracks)
         with self.lock:
             self._passages(t, fetched)
             self._bound_estimated(t, at)
@@ -1586,7 +1654,8 @@ class Tracker:
                     "eta_spread": self._eta_spread(),
                     # the same split by line, and by how old the bus's GPS was when predicted
                     "eta_by_line": self._eta_spread("line"),
-                    "eta_by_gps_age": self._eta_spread("gps_age")}
+                    "eta_by_gps_age": self._eta_spread("gps_age"),
+                    "feed": self.feed.summary(now)}
 
     def _eta_spread(self, by=None):
         """Mean, median and p95 of each method's absolute error, per horizon, and with by
